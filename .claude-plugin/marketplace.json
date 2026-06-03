@@ -1,0 +1,23 @@
+{
+  "name": "axon-skills",
+  "owner": {
+    "name": "Strykr Labs",
+    "url": "https://axonterminal.ai"
+  },
+  "metadata": {
+    "description": "Skills for Axon — the non-custodial trading terminal for AI agents.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "axon",
+      "source": "./",
+      "description": "Drive the local Axon daemon to trade perps, spot, and lending across six EVM chains + Solana — non-custodially, with RiskGuard + a kill switch. Keys never leave the user's machine.",
+      "version": "1.0.0",
+      "author": { "name": "Strykr Labs", "url": "https://axonterminal.ai" },
+      "homepage": "https://axonterminal.ai",
+      "license": "MIT",
+      "keywords": ["trading", "defi", "hyperliquid", "mcp", "non-custodial", "agent"]
+    }
+  ]
+}
