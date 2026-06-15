@@ -1,7 +1,7 @@
 {
   "name": "axon",
-  "version": "1.0.0",
-  "description": "Drive the local Axon daemon to trade perps, spot, and lending — non-custodially — from any MCP-capable agent. Bundles the axon-trading skill.",
+  "version": "1.1.0",
+  "description": "Drive the local Axon daemon to trade perps, spot, and lending — and run signed strategies (autopilot or ask-first) — non-custodially, from any MCP-capable agent. Bundles the axon-trading skill.",
   "author": { "name": "Strykr Labs", "url": "https://axonterminal.ai" },
   "homepage": "https://axonterminal.ai",
   "repository": "https://github.com/Strykr-Labs/axon-skills",
