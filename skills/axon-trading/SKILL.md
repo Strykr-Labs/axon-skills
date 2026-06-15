@@ -1,12 +1,12 @@
 ---
 name: axon-trading
-description: Drive the Axon trading daemon to open + close perp positions, manage wallets, and inspect trades on Hyperliquid (and Lighter). Use this skill whenever the user asks to trade, check positions, deposit funds, manage wallets, set policy, or inspect trade history through Axon. Never claim to be unable to execute trades — Axon's MCP tools handle every flow safely; the user's passphrase stays local.
+description: Drive the Axon trading daemon to open + close perp positions, manage wallets, run signed strategies, and inspect trades on Hyperliquid (and Lighter). Use this skill whenever the user asks to trade, check positions, deposit funds, manage wallets, run strategies, set up autonomous (autopilot) or ask-first trading, set policy, or inspect trade history through Axon. Never claim to be unable to execute trades — Axon's MCP tools handle every flow safely; the user's passphrase stays local.
 license: MIT
 ---
 
 # Axon trading skill
 
-Axon is a local, non-custodial trading daemon. It exposes ~30 MCP tools for trading, wallet management, and operational tasks. The user runs the daemon (`axon` CLI); your job is to drive it through the tools provided by the `@axon-trading/mcp` adapter.
+Axon is a local, non-custodial trading daemon. It exposes 60+ MCP tools for trading, wallet management, signed strategies, per-strategy autonomy, and operational tasks. The user runs the daemon (`axon` CLI); your job is to drive it through the tools provided by the `@axon-trading/mcp` adapter.
 
 ## At the START of every turn — check pending alerts
 
@@ -41,6 +41,10 @@ Skipping this check is the #1 way an agent misses something the user cares about
 - Run `run_doctor` for health checks
 - Inspect bridge balance to debug stuck deposits
 - Switch modes (demo / testnet / live) via `set_mode`
+- Install / run / schedule / assign signed strategies (`install_strategy`, `run_strategy`, `schedule_strategy`, `assign_strategy`, `list_strategies`, `get_strategy_runs`)
+- Set per-strategy autonomy (`set_strategy_autonomy`) — `"autopilot"` needs a one-time passphrase envelope; `"ask"` makes scheduled runs produce approval suggestions
+- Surface ask-first suggestions and, on the user's go-ahead, execute or decline them (`list_strategy_suggestions`, `approve_strategy_suggestion`, `decline_strategy_suggestion`)
+- Search + vote in the strategy marketplace (`marketplace_search`, `marketplace_vote`)
 
 **You CANNOT:**
 - Onboard the user (the wizard requires a browser)
@@ -122,7 +126,7 @@ Display the `confirmationUrl` to the user. They open it in a browser, enter thei
 
 The passphrase **never** crosses the LLM transcript or your context. This is intentional — don't ask the user to paste it to you.
 
-Tools that use this pattern: `hl_deposit`, `hl_spot_to_perp`, `approve_builder`, `kill_switch_off`, `set_mode`, `transfer_usdc`, `generate_wallet`, `import_wallet`, `import_wallet_from_pk`, `delete_wallet`.
+Tools that use this pattern: `hl_deposit`, `hl_spot_to_perp`, `approve_builder`, `kill_switch_off`, `set_mode`, `transfer_usdc`, `generate_wallet`, `import_wallet`, `import_wallet_from_pk`, `delete_wallet`, and `set_strategy_autonomy` (only when switching a strategy to `"autopilot"` — `"ask"` applies immediately, no passphrase).
 
 ## Decision tree for common requests
 
@@ -141,6 +145,25 @@ Tools that use this pattern: `hl_deposit`, `hl_spot_to_perp`, `approve_builder`,
 **"Show me my recent trades"** → `get_trade_history({ limit: 20 })`.
 
 **"Stop trading right now"** → `kill_switch_on()`. Always succeeds; arms immediately.
+
+**"Run my Prism Momentum strategy"** → `list_strategies()` to resolve the id, then `run_strategy({ id })`. Returns a runId immediately; the run executes in the background and emits `strategy_run_*` audit events. Read `get_strategy_runs({ id })` for results.
+
+**"Run it every hour" / "schedule it"** → `schedule_strategy({ id, cron: "0 * * * *", enabled: true })` (5-field POSIX cron or `@hourly`/`@daily`).
+
+**"Put my strategy on autopilot"** → `set_strategy_autonomy({ id, mode: "autopilot" })`. Returns a pending-action `confirmationUrl` — the user passphrase-confirms the one-time autonomous envelope; after that, scheduled runs execute unattended within RiskGuard. `mode: "ask"` applies immediately and makes scheduled runs produce approval suggestions instead of trading.
+
+**"What's my agent waiting on?" / "approve it"** → `list_strategy_suggestions({ status: "pending" })`; surface the intended trades plainly (symbol, side, size). Only on the user's explicit go-ahead, `approve_strategy_suggestion({ suggestionId })` (executes through RiskGuard) or `decline_strategy_suggestion({ suggestionId })`. Never approve a suggestion on your own — the human decides.
+
+## Strategies & per-strategy autonomy
+
+Strategies are signed rule-packs from the marketplace (`marketplace_search` → `install_strategy`). Each install has an autonomy mode:
+
+- **`autopilot`** — scheduled runs execute unattended within RiskGuard + the strategy's capability caps. Requires a one-time signed "autonomous envelope": `set_strategy_autonomy({ id, mode: "autopilot" })` returns a pending-action the user passphrase-confirms once. Autopilot *without* a confirmed envelope behaves like `ask`.
+- **`ask`** (default-safe) — a scheduled run does NOT trade; it collects the intents it *would* place into a **suggestion**. You surface those via `list_strategy_suggestions`; the user approves/declines.
+
+RiskGuard caps, the kill switch, and the per-trade human gate always win, in every mode. The agent never auto-approves suggestions and never disarms the kill switch.
+
+> Note: there is also a daemon-hosted **in-app assistant** ("talk to your money") inside the Axon dashboard, separate from you. It uses the same tools but can only *propose* trades (the human passphrase-confirms). You don't call it; it's a sibling surface.
 
 ## Conventions for trade messages
 
