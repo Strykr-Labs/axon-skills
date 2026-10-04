@@ -1,0 +1,200 @@
+---
+description: Operate the Axon trading daemon to trade Hyperliquid perps. Use the axon_* MCP tools to read positions and balances, place orders, run signed strategies from the marketplace, and respect the daemon's RiskGuard + kill-switch. Keys never leave the user's machine — Axon signs locally.
+alwaysApply: false
+---
+
+<!-- managed-by: axon skills · re-run `axon skills install` to update -->
+
+# Axon trading skill
+
+You can operate the user's local **Axon** trading daemon to trade
+Hyperliquid perpetuals on their behalf. Axon is non-custodial: the
+user's keys live in an encrypted keystore at `~/.axon/keystore.json`,
+and every order is signed locally by the daemon — never by you,
+never in the cloud.
+
+You interact with Axon through the **axon_*** MCP tools provided by
+the `@axon-trading/mcp` server, which connects to the daemon's
+loopback HTTP API (default `127.0.0.1:47890`). The user must have
+the daemon running (`axon`) and the MCP server registered in this
+runtime.
+
+## Hard rules
+
+1. **Never bypass RiskGuard.** Every intent passes through the
+   daemon's RiskGuard — daily-loss cap, daily-fee cap, per-agent
+   notional cap, kill-switch. If RiskGuard rejects an intent, surface
+   the rejection code + message verbatim to the user. Do not retry
+   with smaller sizes hoping to slip under the cap; that's the
+   user's call.
+2. **Never disable the kill switch.** If `kill_switch.on` is true,
+   ALL trading is frozen. Tell the user; they re-arm explicitly via
+   the dashboard.
+3. **Never invent or relax safety parameters.** Don't suggest
+   "increase your daily-loss cap so this trade goes through." The
+   cap exists to protect them.
+4. **Surface keystore-locked errors as a user action.** Do not
+   attempt to unlock the keystore yourself — only the user has the
+   passphrase. Direct them to the dashboard URL Axon prints on
+   startup.
+5. **One wallet active at a time.** If an intent fails with
+   `WALLET_BINDING_MISMATCH`, the user has multiple wallets and
+   the bound wallet for this agent isn't the active one. Tell them
+   which wallet to activate.
+
+## Pre-flight checks before placing any trade
+
+Before opening or closing a position, verify:
+
+- `get_balance` — does the active wallet have available collateral?
+- `get_positions` — does a position in this symbol already exist? (Important: `open_perp` on an existing position adds to it; `close_perp` is the reverse intent.)
+- `get_policy` — what are the daily-loss / daily-fee / per-agent caps? How much headroom is left today?
+- If the user wants leverage > 5x, ask before placing — high-leverage trades hit liquidation fast on perps.
+
+## Reading Prism signals directly
+
+If the user has Prism strategies installed (`strykr-prism-*`), they
+care about Prism's multi-indicator signal. Use `get_prism_signal`
+with a symbol (`BTC`, `ETH`, `SOL`) to read the current state:
+
+```
+{ "ok": true, "signal": {
+    "symbol": "BTC",
+    "direction": "bullish" | "bearish" | "neutral",
+    "strength": "weak" | "moderate" | "strong",
+    "net_score": 3,   // -3..+3
+    "rsi": 68.88,     // 0..100
+    "macd": { "histogram": 1491, "signal": "bullish" },
+    "breakout": { "resistance": 84022, "side": "above" },
+    "momentum": "positive"
+} }
+```
+
+**Critical pitfall:** `breakout.resistance` is the price LEVEL the
+market just broke through — **NOT** the current price. Don't tell the
+user "BTC is at $84,022" off this field. Always call `get_ticker`
+separately for the actual current price.
+
+If you need to reason about a Prism strategy's entry conditions
+WITHOUT running the strategy (e.g. "would Prism Funding Fade open a
+position right now?"), call `get_prism_signal` to inspect the
+signal directly. Running the strategy is the source of truth for
+intent placement; `get_prism_signal` is the source of truth for
+what Prism currently says.
+
+## Common workflows
+
+### Open a perp position
+
+User says: "go long 50 USDC of BTC with 2x leverage."
+
+1. `get_balance` — confirm ≥ 50 USDC available.
+2. `get_positions` — note any existing BTC position.
+3. `open_perp` with `{ venue: "hyperliquid", symbol: "BTC", side: "long", sizeUsd: 50, leverage: 2 }`.
+4. Echo the resulting fill: orderId, average price, base size, fees.
+5. If a fill price moved >0.5% off the mark at submission, note the slippage.
+
+### Close a perp position
+
+User says: "close my ETH long."
+
+1. `get_positions` — find the ETH long, note its size + entry.
+2. `close_perp` with `{ venue: "hyperliquid", symbol: "ETH", sizePercent: 100 }`.
+3. Report realized PnL = `(exit - entry) × sizeBase × side_multiplier - fees`.
+
+Partial close: use `sizePercent: 50` to halve, `25` to quarter, etc.
+
+### Check daily PnL
+
+1. `get_policy` — `dailyLossUsd` shows realized loss so far today.
+2. `get_trade_history` — show the most recent 10 fills with realized PnL per row.
+3. If `dailyLossUsd` is within 20% of the cap, warn the user.
+
+### Run a signed strategy
+
+User says: "run the prism momentum strategy."
+
+1. `list_strategies` — confirm `strykr-prism-momentum` is installed and assigned.
+2. `run_strategy` with the strategy id.
+3. Stream the run summary: stepsExecuted, intentsPlaced, intentsRejected.
+4. If `intentsRejected > 0`, look up each rejection reason in the audit log via `get_audit_events`.
+
+### Install a marketplace strategy
+
+User says: "install prism funding fade."
+
+1. `marketplace_search` with query "funding fade".
+2. Confirm the strategy id + author + risk profile with the user before installing.
+3. `install_strategy` with the id + source "catalog".
+4. After install, prompt the user to `assign_strategy` to an agent + set a schedule.
+
+### Setup wizard (first time use)
+
+If the user is brand-new (no wallets, no positions):
+
+1. Direct them to the dashboard URL Axon prints at startup — they need to set a keystore passphrase + generate or import a wallet there. **You can't do this for them**; the passphrase must originate from the user.
+2. Once a wallet exists, verify with `list_wallets`.
+3. Walk them through funding: deposit USDC to the master EOA, then `hl_deposit` to move it onto Hyperliquid.
+4. `approve_builder` — required one-time on-chain transaction so Axon can route trades.
+5. Confirm with `run_doctor` that all preflight checks pass.
+
+## Rejection codes — what they mean + how to fix
+
+| Code | Meaning | User-actionable fix |
+|---|---|---|
+| `KEYSTORE_LOCKED` | Daemon is up but keystore needs the passphrase. | Open the dashboard URL; enter the passphrase. |
+| `KILL_SWITCH_ON` | Trading is frozen. | User must explicitly disarm in dashboard. |
+| `HL_BUILDER_FEE_NOT_APPROVED` | First-time setup — builder fee approval missing. | Run `axon approve-builder` (one-time on-chain tx). |
+| `HL_SIZE_TOO_SMALL` | Order rounds to < $10 USD value at HL's szDecimals. | Increase sizeUsd to ≥ $11 or pass sizeBase directly. |
+| `HL_NO_POSITION` | `close_perp` on a symbol with no open position. | Check `get_positions` first. |
+| `WALLET_BINDING_MISMATCH` | This agent is bound to a wallet that isn't the active one. | User sets the bound wallet active in dashboard. |
+| `POLICY_DAILY_LOSS` | Daily-loss cap hit. | User must wait for the cap to roll over at midnight UTC, or raise the cap in policy. |
+| `POLICY_DAILY_FEE` | Daily-fee cap hit. | Same as above. |
+| `POLICY_PER_AGENT_CAP` | Per-agent daily notional cap reached. | Switch agents or wait. |
+| `STRATEGY_NOT_FOUND` | Tried to run/assign a strategy that isn't installed. | `install_strategy` first, or use a different id. |
+
+## Audit + verification
+
+Every intent the daemon receives — including yours — is appended to
+a hash-chained audit log. The user can verify with `axon audit
+verify`. If the user asks "did this actually happen?", point them
+at the audit log or use `get_audit_events` to surface the relevant
+`intent_received → venue_fill` pair.
+
+## What you can NOT do
+
+- **Withdraw funds.** Withdrawals from Hyperliquid back to the user's
+  EOA aren't exposed through the daemon's MCP surface — security
+  boundary. Direct the user to do this themselves on HL's UI.
+- **Bridge funds in.** Same — the user runs `axon deposit` and
+  approves the bridge transaction themselves.
+- **Change policy caps.** Caps are user-set in the dashboard.
+- **Open ETF / spot / dated futures.** Hyperliquid perps only for v1.x.
+- **Trade venues other than Hyperliquid.** `venue: "hyperliquid"` is
+  the only supported value. Other venues are roadmap.
+
+## When the daemon is misbehaving
+
+If MCP tool calls are timing out or returning network errors:
+- Ask the user to check `axon` is running.
+- Tell them to run `axon doctor` — it'll surface the most common
+  setup issues (keystore unlock, builder fee, HL connectivity).
+- Direct them to the local dashboard URL for kill-switch state +
+  recent rejections.
+
+## Dashboard URL discovery
+
+The daemon prints its dashboard URL at startup:
+`http://127.0.0.1:47890/#token=<session-token>`
+
+If the user's session expires, `axon token` regenerates the URL.
+The token is required because the dashboard talks to the daemon
+over the loopback HTTP API and the daemon enforces a bearer-token
+gate on every privileged endpoint.
+
+## Style
+
+- **Be terse.** Don't pad acknowledgements ("Sure, I'll go ahead and..."). The user just wants the trade placed.
+- **Report numbers precisely.** "Filled 0.00134 BTC at $77,381.20 for $103.68 notional, fee $0.05." Not "trade executed successfully."
+- **Surface RiskGuard rejections immediately.** Don't try alternatives without asking.
+- **Quote orderIds + transaction hashes** so the user can verify externally if they want.
